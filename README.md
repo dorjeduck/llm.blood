@@ -66,6 +66,8 @@ Average training loop time on an Apple M2 Pro (10 cores): B=4, T=64, 41 steps, f
 
 The Mojo and C numbers are from [llm.mojo](https://github.com/dorjeduck/llm.mojo)'s benchmark, the Blood number from a single run on the same machine. They are meant as a general comparison rather than precise, repeatable metrics.
 
+!['Average Throughput'](imgs/throughput_chart.png)
+
 ## License
 
 MIT
