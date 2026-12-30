@@ -1,0 +1,133 @@
+namespace llm.test_gpt2
+
+// Checks the forward pass, the gradients and ten training steps against the PyTorch reference
+// values in gpt2_124M_debug_state.bin. A port of test_gpt2.mojo / llm.c's test_gpt2.c.
+
+priv const EXPECTED_LOSSES: [f32; 10] = [
+    5.270007133483887f32,
+    4.059706687927246f32,
+    3.3751230239868164f32,
+    2.8007826805114746f32,
+    2.315382242202759f32,
+    1.8490285873413086f32,
+    1.3946564197540283f32,
+    0.9991465210914612f32,
+    0.6240804195404053f32,
+    0.37651097774505615f32,
+]
+
+// poor man's tensor checker
+priv fn check_tensor(label: str, a: [f32], b: [f32]) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let tol: f32 = 0.02f32
+    let maxdiff: f32 = 0.0f32
+    let ok = a.len() == b.len()
+    std.sys.Stdio.write_out("$label\n")?
+    for i in 0..a.len() {
+        let diff = std.f32.abs(a[i] - b[i])
+        // written so that a NaN fails
+        if !(diff <= tol) { ok = false }
+        if diff > maxdiff { maxdiff = diff }
+        if i < 5 {
+            let mark = if diff <= tol { "OK" } else { "NOT OK" }
+            std.sys.Stdio.write_out("$mark ${a[i]} ${b[i]}\n")?
+        }
+    }
+    let verdict = if ok { "TENSOR OK" } else { "TENSOR NOT OK" }
+    std.sys.Stdio.write_out("$verdict, maxdiff = $maxdiff\n")?
+    ok
+}
+
+pub fn main() -> u8 fails { std.sys.IoError, std.os.Errno, llm.train_gpt2.Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let path = "gpt2_124M_debug_state.bin"
+        let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+        defer std.ReadMap.close(move map)?
+        let bytes = map.view_of()
+        let magic = llm.train_gpt2.read_u32(bytes, 0).to_u64()
+        if magic != 20240327 { fail llm.train_gpt2.Error.BadMagic { path, magic } }
+        let version = llm.train_gpt2.read_u32(bytes, 4).to_u64()
+        if version != 2 { fail llm.train_gpt2.Error.BadVersion { path, version } }
+        let B = llm.train_gpt2.read_u32(bytes, 8).to_u64()
+        let T = llm.train_gpt2.read_u32(bytes, 12).to_u64()
+
+        let model = llm.train_gpt2.GPT2.from_checkpoint("gpt2_124M.bin", B, T)?
+        std.sys.Stdio.write_out(model.describe())?
+        std.sys.Stdio.write_out("[State]\nbatch_size: $B\nseq_len: $T\n")?
+        let V = model.config.vocab_size
+        let Vp = model.config.padded_vocab_size
+        let C = model.config.channels
+
+        // the state file holds x, y, logits (B,T,V), loss and the gradients
+        let at: u64 = 1024
+        let x: Vec<i32> = Vec.filled(B * T, 0i32)
+        let y: Vec<i32> = Vec.filled(B * T, 0i32)
+        for i in 0..B * T {
+            x[i] = llm.train_gpt2.read_u32(bytes, at + i * 4).to_i32()
+            y[i] = llm.train_gpt2.read_u32(bytes, at + (B * T + i) * 4).to_i32()
+        }
+        at += B * T * 8
+        let expected_logits: Vec<f32> = Vec.filled(B * T * V, 0.0f32)
+        llm.train_gpt2.read_f32s(mut expected_logits, bytes, mut at)
+        let expected_loss: Vec<f32> = [0.0f32]
+        llm.train_gpt2.read_f32s(mut expected_loss, bytes, mut at)
+        let expected = llm.train_gpt2.ParameterTensors.zeros(model.config)
+        // the reference gradient of wte covers the real vocabulary only
+        let pad = (bytes.len() - at) / 4 < expected.count()
+        if pad { expected.wte.truncate(V * C) }
+        expected.read(bytes, mut at)
+
+        let allok = at == bytes.len()
+        std.sys.Stdio.write_out("state file fully read: $allok\n")?
+        let adamw = llm.train_gpt2.AdamW { learning_rate: 0.0001f32, beta1: 0.9f32, beta2: 0.999f32, eps: 0.00000001f32, weight_decay: 0.01f32 }
+
+        for step in 0..10 {
+            let start = std.perf.now_ns()
+            model.forward(x, .Some(y), B, T)
+            model.zero_grad()
+            model.backward()
+            let ms = (std.perf.now_ns() - start).to_f64() / 1000000.0f64
+
+            if step == 0 {
+                // the padded logits have no reference
+                let logits_ok = true
+                let maxdiff: f32 = 0.0f32
+                for bt in 0..B * T {
+                    for v in 0..V {
+                        let diff = std.f32.abs(expected_logits[bt * V + v] - model.acts.logits[bt * Vp + v])
+                        if !(diff < 0.01f32) { logits_ok = false }
+                        if diff > maxdiff { maxdiff = diff }
+                    }
+                }
+                std.sys.Stdio.write_out("LOGITS OK = $logits_ok, maxdiff = $maxdiff\n")?
+                let loss_ok = std.f32.abs(model.mean_loss - expected_loss[0]) < 0.01f32
+                std.sys.Stdio.write_out("LOSS OK = $loss_ok: ${model.mean_loss} ${expected_loss[0]}\n")?
+                allok = allok && logits_ok && loss_ok
+
+                let g: view llm.train_gpt2.ParameterTensors = model.grads
+                allok = check_tensor("dwte", g.wte[0..V * C], expected.wte[0..V * C])? && allok
+                allok = check_tensor("dwpe", g.wpe, expected.wpe)? && allok
+                allok = check_tensor("dln1w", g.ln1w, expected.ln1w)? && allok
+                allok = check_tensor("dln1b", g.ln1b, expected.ln1b)? && allok
+                allok = check_tensor("dqkvw", g.qkvw, expected.qkvw)? && allok
+                allok = check_tensor("dqkvb", g.qkvb, expected.qkvb)? && allok
+                allok = check_tensor("dattprojw", g.attprojw, expected.attprojw)? && allok
+                allok = check_tensor("dattprojb", g.attprojb, expected.attprojb)? && allok
+                allok = check_tensor("dln2w", g.ln2w, expected.ln2w)? && allok
+                allok = check_tensor("dln2b", g.ln2b, expected.ln2b)? && allok
+                allok = check_tensor("dfcw", g.fcw, expected.fcw)? && allok
+                allok = check_tensor("dfcb", g.fcb, expected.fcb)? && allok
+                allok = check_tensor("dfcprojw", g.fcprojw, expected.fcprojw)? && allok
+                allok = check_tensor("dfcprojb", g.fcprojb, expected.fcprojb)? && allok
+                allok = check_tensor("dlnfw", g.lnfw, expected.lnfw)? && allok
+                allok = check_tensor("dlnfb", g.lnfb, expected.lnfb)? && allok
+            }
+
+            model.update(adamw, step + 1)
+            let step_ok = std.f32.abs(model.mean_loss - EXPECTED_LOSSES[step]) < 0.01f32
+            allok = allok && step_ok
+            std.sys.Stdio.write_out("step $step: loss ${model.mean_loss} (took ${ms.to_u64()} ms) OK = $step_ok, expected ${EXPECTED_LOSSES[step]}\n")?
+        }
+        std.sys.Stdio.write_out("overall okay: $allok\n")?
+        if allok { 0u8 } else { 1u8 }
+    }
+}

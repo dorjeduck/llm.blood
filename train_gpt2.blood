@@ -1,0 +1,1313 @@
+namespace llm.train_gpt2
+
+// GPT-2 training on the CPU, in one file. A port of llm.mojo's train_gpt2.mojo, itself a port of
+// the current version of Andrej Karpathy's llm.c (train_gpt2.c). It splits the work like the
+// Mojo version, except where Blood requires otherwise:
+// - Tensors are separate `Vec<f32>`s and layers work on bounds-checked slices of them: Blood refuses
+//   raw pointers in parallel loops, and two slices of one array in one call.
+// - A parallel loop writes one array, so where a Mojo loop writes several (layernorm forward,
+//   attention, the bias gradient of matmul backward, residual backward, AdamW) there is one loop per array.
+// - exp, tanh and cosh run one value at a time: Blood has no SIMD versions of them.
+
+priv const HEADER_BYTES: u64 = 1024 // 256 int32 values
+priv const NUM_PARALLELIZE: u64 = 8 // pieces for the elementwise loops
+
+@derive(Show)
+pub enum Error {
+    BadMagic { path: str, magic: u64 }
+    BadVersion { path: str, version: u64 }
+    FileTooSmall { path: str }
+    BadFileSize { path: str }
+    BadVocabSize { path: str, vocab_size: u64 }
+}
+
+// ----------------------------------------------------------------------------
+// SIMD helpers. Sums add up 16 elements at a time, then the rest one by one, like Mojo's
+// vectorize[16] on Apple silicon.
+
+// acc + sum of x[i] * y[i]
+priv fn dot(acc: f32, x: [f32], y: [f32]) -> f32 {
+    let n = x.len()
+    let s = acc
+    let i: u64 = 0
+    while i + 16 <= n {
+        let p = std.simd.f32x8.load_slice(x, i).mul(std.simd.f32x8.load_slice(y, i))
+        let q = std.simd.f32x8.load_slice(x, i + 8).mul(std.simd.f32x8.load_slice(y, i + 8))
+        s += p.add(q).reduce_add()
+        i += 16
+    }
+    while i < n {
+        s += x[i] * y[i]
+        i += 1
+    }
+    s
+}
+
+priv fn sum(x: [f32]) -> f32 {
+    let n = x.len()
+    let s: f32 = 0.0f32
+    let i: u64 = 0
+    while i + 16 <= n {
+        s += std.simd.f32x8.load_slice(x, i).add(std.simd.f32x8.load_slice(x, i + 8)).reduce_add()
+        i += 16
+    }
+    while i < n {
+        s += x[i]
+        i += 1
+    }
+    s
+}
+
+// y[i] += a * x[i]
+priv fn axpy(mut y: [f32], a: f32, x: [f32]) {
+    let n = y.len()
+    let va = std.simd.f32x8.splat(a)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut y, i)
+        i += 8
+    }
+    while i < n {
+        y[i] = std.f32.fma(a, x[i], y[i])
+        i += 1
+    }
+}
+
+// y[i] += a * x[i] * b
+priv fn axpy2(mut y: [f32], a: f32, x: [f32], b: f32) {
+    let n = y.len()
+    let va = std.simd.f32x8.splat(a)
+    let vb = std.simd.f32x8.splat(b)
+    let i: u64 = 0
+    while i + 8 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va.mul(std.simd.f32x8.load_slice(x, i)), vb, std.simd.f32x8.load_slice(y, i)), mut y, i)
+        i += 8
+    }
+    while i < n {
+        y[i] = std.f32.fma(a * x[i], b, y[i])
+        i += 1
+    }
+}
+
+// ----------------------------------------------------------------------------
+// all the individual layers' forward and backward passes
+// B = batch_size, T = sequence_length, C = channels, V = vocab_size
+
+priv fn encoder_forward(mut out: [f32], inp: [i32], wte: [f32], wpe: [f32], B: u64, T: u64, C: u64) needs { std.tasks.Tasks } {
+    // out is (B,T,C), inp is (B,T) of token ids, wte is (V,C), wpe is (maxT,C)
+    std.tasks.par_for_chunks_mut(mut out[0..B * T * C], T * C, { b, mut o =>
+        for t in 0..T {
+            let ix = inp[b * T + t].to_u64()
+            for i in 0..C { o[t * C + i] = wte[ix * C + i] + wpe[t * C + i] }
+        }
+    })
+}
+
+priv fn encoder_backward(mut dwte: [f32], mut dwpe: [f32], dout: [f32], inp: [i32], B: u64, T: u64, C: u64) {
+    // serial: every b accumulates into the same dwte and dwpe
+    for bt in 0..B * T {
+        let ix = inp[bt].to_u64()
+        let t = bt % T
+        for i in 0..C {
+            let d = dout[bt * C + i]
+            dwte[ix * C + i] += d
+            dwpe[t * C + i] += d
+        }
+    }
+}
+
+priv fn layernorm_forward(
+    mut out: [f32], mut mean: [f32], mut rstd: [f32],
+    inp: [f32], weight: [f32], bias: [f32],
+    B: u64, T: u64, C: u64,
+) needs { std.tasks.Tasks } {
+    // out and inp are (B,T,C), mean and rstd are (B,T) buffers for the backward pass
+    let eps: f32 = 0.00001f32
+    let n = C.to_f32()
+    // the mean, parallel over B
+    std.tasks.par_for_chunks_mut(mut mean[0..B * T], T, { b, mut mc =>
+        for t in 0..T {
+            let bt = b * T + t
+            mc[t] = sum(inp[bt * C..(bt + 1) * C]) / n
+        }
+    })
+    // the rstd from the variance (without any bias correction)
+    std.tasks.par_for_chunks_mut(mut rstd[0..B * T], T, { b, mut rc =>
+        for t in 0..T {
+            let bt = b * T + t
+            let x = inp[bt * C..(bt + 1) * C]
+            let m = mean[bt]
+            let vm = std.simd.f32x8.splat(m)
+            let v: f32 = 0.0f32
+            let i: u64 = 0
+            while i + 16 <= C {
+                let a = std.simd.f32x8.load_slice(x, i).sub(vm)
+                let c = std.simd.f32x8.load_slice(x, i + 8).sub(vm)
+                v += a.mul(a).add(c.mul(c)).reduce_add()
+                i += 16
+            }
+            while i < C {
+                let shift = x[i] - m
+                v += shift * shift
+                i += 1
+            }
+            rc[t] = 1.0f32 / std.f32.sqrt(v / n + eps)
+        }
+    })
+    // normalize, scale and shift
+    std.tasks.par_for_chunks_mut(mut out[0..B * T * C], T * C, { b, mut oc =>
+        for t in 0..T {
+            let bt = b * T + t
+            let m = mean[bt]
+            let s = rstd[bt]
+            for i in 0..C {
+                let norm = s * (inp[bt * C + i] - m)
+                oc[t * C + i] = norm * weight[i] + bias[i]
+            }
+        }
+    })
+}
+
+priv fn layernorm_backward(
+    mut dinp: [f32], mut dweight: [f32], mut dbias: [f32],
+    dout: [f32], inp: [f32], weight: [f32], mean: [f32], rstd: [f32],
+    B: u64, T: u64, C: u64,
+) {
+    // serial: every b accumulates into the same dweight and dbias
+    let n = C.to_f32()
+    for bt in 0..B * T {
+        let d = dout[bt * C..(bt + 1) * C]
+        let x = inp[bt * C..(bt + 1) * C]
+        let m = mean[bt]
+        let s = rstd[bt]
+        // first: two reduce operations
+        let vm = std.simd.f32x8.splat(m)
+        let vs = std.simd.f32x8.splat(s)
+        let dnorm_mean: f32 = 0.0f32
+        let dnorm_norm_mean: f32 = 0.0f32
+        let i: u64 = 0
+        while i + 16 <= C {
+            let n0 = std.simd.f32x8.load_slice(x, i).sub(vm).mul(vs)
+            let n1 = std.simd.f32x8.load_slice(x, i + 8).sub(vm).mul(vs)
+            let d0 = std.simd.f32x8.load_slice(weight, i).mul(std.simd.f32x8.load_slice(d, i))
+            let d1 = std.simd.f32x8.load_slice(weight, i + 8).mul(std.simd.f32x8.load_slice(d, i + 8))
+            dnorm_mean += d0.add(d1).reduce_add()
+            dnorm_norm_mean += d0.mul(n0).add(d1.mul(n1)).reduce_add()
+            i += 16
+        }
+        while i < C {
+            let norm = (x[i] - m) * s
+            let dnorm = weight[i] * d[i]
+            dnorm_mean += dnorm
+            dnorm_norm_mean += dnorm * norm
+            i += 1
+        }
+        dnorm_mean = dnorm_mean / n
+        dnorm_norm_mean = dnorm_norm_mean / n
+        // now iterate again and accumulate all the gradients
+        let o = bt * C
+        for j in 0..C {
+            let norm = (x[j] - m) * s
+            let dnorm = weight[j] * d[j]
+            dbias[j] += d[j]
+            dweight[j] += norm * d[j]
+            dinp[o + j] += (dnorm - dnorm_mean - norm * dnorm_norm_mean) * s
+        }
+    }
+}
+
+priv const LOOP_UNROLL: u64 = 8
+
+priv fn matmul_forward_naive(
+    mut out: [f32], inp: [f32], weight: [f32], bias: Option<[f32]>,
+    C: u64, OC: u64,
+) needs { std.tasks.Tasks } {
+    // the most naive implementation of matrix multiplication
+    // this serves as an algorithmic reference, and as a fallback for
+    // unfriendly input shapes inside matmul_forward(), below. parallel over B*T
+    std.tasks.par_for_chunks_mut(mut out, OC, { bt, mut ob =>
+        let x = inp[bt * C..(bt + 1) * C]
+        for o in 0..OC {
+            let val = if bias is .Some(bs) { bs[o] } else { 0.0f32 }
+            ob[o] = dot(val, x, weight[o * C..(o + 1) * C])
+        }
+    })
+}
+
+// acc + sum of x[i] * y[i] for i from `from` to the end
+priv fn dot_tail(acc: f32, x: [f32], y: [f32], from: u64) -> f32 {
+    let s = acc
+    for i in from..x.len() { s += x[i] * y[i] }
+    s
+}
+
+priv fn matmul_forward(
+    mut out: [f32], inp: [f32], weight: [f32], bias: Option<[f32]>,
+    C: u64, OC: u64,
+) needs { std.tasks.Tasks } {
+    // most of the running time is spent here and in matmul_backward
+    // therefore, the implementation below is very mildly optimized
+    // this function is otherwise identical to that of matmul_forward_naive()
+    // inp is (B,T,C), weight is (OC,C), bias is (OC), out is (B,T,OC)
+
+    // make sure the tiled loop will be correct or fallback to naive version
+    if (out.len() / OC) % LOOP_UNROLL != 0 {
+        matmul_forward_naive(mut out, inp, weight, bias, C, OC)
+        return
+    }
+
+    // collapse the B and T loops into one and tile it in blocks of LOOP_UNROLL rows,
+    // so each loaded weight is reused LOOP_UNROLL many times; parallel over the tiles
+    std.tasks.par_for_chunks_mut(mut out, LOOP_UNROLL * OC, { tile, mut ot =>
+        let obt = tile * LOOP_UNROLL
+        let x0 = inp[(obt + 0) * C..(obt + 1) * C]
+        let x1 = inp[(obt + 1) * C..(obt + 2) * C]
+        let x2 = inp[(obt + 2) * C..(obt + 3) * C]
+        let x3 = inp[(obt + 3) * C..(obt + 4) * C]
+        let x4 = inp[(obt + 4) * C..(obt + 5) * C]
+        let x5 = inp[(obt + 5) * C..(obt + 6) * C]
+        let x6 = inp[(obt + 6) * C..(obt + 7) * C]
+        let x7 = inp[(obt + 7) * C..(obt + 8) * C]
+        for o in 0..OC {
+            let w = weight[o * C..(o + 1) * C]
+            // we'll keep LOOP_UNROLL many results in registers, each as a 16-wide
+            // partial sum held in two f32x8 (lo: elements 0..8, hi: 8..16 of each block)
+            let lo0 = std.simd.f32x8.splat(0.0f32)
+            let hi0 = std.simd.f32x8.splat(0.0f32)
+            let lo1 = std.simd.f32x8.splat(0.0f32)
+            let hi1 = std.simd.f32x8.splat(0.0f32)
+            let lo2 = std.simd.f32x8.splat(0.0f32)
+            let hi2 = std.simd.f32x8.splat(0.0f32)
+            let lo3 = std.simd.f32x8.splat(0.0f32)
+            let hi3 = std.simd.f32x8.splat(0.0f32)
+            let lo4 = std.simd.f32x8.splat(0.0f32)
+            let hi4 = std.simd.f32x8.splat(0.0f32)
+            let lo5 = std.simd.f32x8.splat(0.0f32)
+            let hi5 = std.simd.f32x8.splat(0.0f32)
+            let lo6 = std.simd.f32x8.splat(0.0f32)
+            let hi6 = std.simd.f32x8.splat(0.0f32)
+            let lo7 = std.simd.f32x8.splat(0.0f32)
+            let hi7 = std.simd.f32x8.splat(0.0f32)
+            let i: u64 = 0
+            while i + 16 <= C {
+                let wl = std.simd.f32x8.load_slice(w, i)
+                let wh = std.simd.f32x8.load_slice(w, i + 8)
+                lo0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x0, i), wl, lo0)
+                hi0 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x0, i + 8), wh, hi0)
+                lo1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x1, i), wl, lo1)
+                hi1 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x1, i + 8), wh, hi1)
+                lo2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x2, i), wl, lo2)
+                hi2 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x2, i + 8), wh, hi2)
+                lo3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x3, i), wl, lo3)
+                hi3 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x3, i + 8), wh, hi3)
+                lo4 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x4, i), wl, lo4)
+                hi4 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x4, i + 8), wh, hi4)
+                lo5 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x5, i), wl, lo5)
+                hi5 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x5, i + 8), wh, hi5)
+                lo6 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x6, i), wl, lo6)
+                hi6 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x6, i + 8), wh, hi6)
+                lo7 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x7, i), wl, lo7)
+                hi7 = std.simd.f32x8.fma(std.simd.f32x8.load_slice(x7, i + 8), wh, hi7)
+                i += 16
+            }
+            // write back results, with the bias (if it exists) and the elements
+            // left over at the end of the row
+            let val = if bias is .Some(bs) { bs[o] } else { 0.0f32 }
+            ot[0 * OC + o] = dot_tail(val + lo0.add(hi0).reduce_add(), x0, w, i)
+            ot[1 * OC + o] = dot_tail(val + lo1.add(hi1).reduce_add(), x1, w, i)
+            ot[2 * OC + o] = dot_tail(val + lo2.add(hi2).reduce_add(), x2, w, i)
+            ot[3 * OC + o] = dot_tail(val + lo3.add(hi3).reduce_add(), x3, w, i)
+            ot[4 * OC + o] = dot_tail(val + lo4.add(hi4).reduce_add(), x4, w, i)
+            ot[5 * OC + o] = dot_tail(val + lo5.add(hi5).reduce_add(), x5, w, i)
+            ot[6 * OC + o] = dot_tail(val + lo6.add(hi6).reduce_add(), x6, w, i)
+            ot[7 * OC + o] = dot_tail(val + lo7.add(hi7).reduce_add(), x7, w, i)
+        }
+    })
+}
+
+priv fn matmul_backward(
+    mut dinp: [f32], mut dweight: [f32], mut dbias: [f32],
+    dout: [f32], inp: [f32], weight: [f32],
+    C: u64, OC: u64,
+) needs { std.tasks.Tasks } {
+    // dbias is empty for a layer without bias
+    // backward into inp first, parallel over B*T
+    std.tasks.par_for_chunks_mut(mut dinp, C, { bt, mut di =>
+        for o in 0..OC { axpy(mut di, dout[bt * OC + o], weight[o * C..(o + 1) * C]) }
+    })
+    // backward into weight and bias, parallel over output channels
+    let BT = dout.len() / OC
+    std.tasks.par_for_chunks_mut(mut dweight, C, { o, mut dwrow =>
+        for bt in 0..BT { axpy(mut dwrow, dout[bt * OC + o], inp[bt * C..(bt + 1) * C]) }
+    })
+    std.tasks.par_for_chunks_mut(mut dbias, 1, { o, mut db =>
+        for bt in 0..BT { db[0] += dout[bt * OC + o] }
+    })
+}
+
+priv fn attention_forward(
+    mut out: [f32], mut preatt: [f32], mut att: [f32], inp: [f32],
+    B: u64, T: u64, C: u64, NH: u64,
+) needs { std.tasks.Tasks } {
+    // inp is (B,T,3C) holding query, key, value; preatt and att are (B,NH,T,T); out is (B,T,C)
+    let C3 = C * 3
+    let hs = C / NH // head size
+    let scale = 1.0f32 / std.f32.sqrt(hs.to_f32())
+    let TT = T * T
+    let BH = NH * TT
+
+    // pass 1: calculate query dot key, parallel over B
+    std.tasks.par_for_chunks_mut(mut preatt[0..B * BH], BH, { b, mut pre =>
+        for t in 0..T {
+            for h in 0..NH {
+                let q = b * T * C3 + t * C3 + h * hs
+                let row = h * TT + t * T
+                for t2 in 0..t + 1 {
+                    let k = b * T * C3 + t2 * C3 + h * hs + C // +C because it's key
+                    pre[row + t2] = dot(0.0f32, inp[q..q + hs], inp[k..k + hs]) * scale
+                }
+            }
+        }
+    })
+
+    // pass 2: calculate the exp and keep track of sum; pass 3: normalize to get the softmax
+    std.tasks.par_for_chunks_mut(mut att[0..B * BH], BH, { b, mut a =>
+        for t in 0..T {
+            for h in 0..NH {
+                let row = h * TT + t * T
+                let pre = preatt[b * BH + row..b * BH + row + t + 1]
+                let maxval = std.f32.from_bits(0xff7fffffu32) // lowest finite f32
+                for p in pre { if p > maxval { maxval = p } }
+                for t2 in 0..t + 1 { a[row + t2] = std.f32.exp(pre[t2] - maxval) }
+                let expsum = sum(a[row..row + t + 1])
+                let expsum_inv = if expsum != 0.0f32 { 1.0f32 / expsum } else { 0.0f32 }
+                for t2 in 0..t + 1 { a[row + t2] = a[row + t2] * expsum_inv }
+                for t2 in t + 1..T { a[row + t2] = 0.0f32 }
+            }
+        }
+    })
+
+    // pass 4: accumulate weighted values into the output of attention
+    std.tasks.par_for_chunks_mut(mut out[0..B * T * C], T * C, { b, mut o =>
+        for t in 0..T {
+            for h in 0..NH {
+                let ob = t * C + h * hs
+                let row = b * BH + h * TT + t * T
+                for i in ob..ob + hs { o[i] = 0.0f32 }
+                for t2 in 0..t + 1 {
+                    let v = b * T * C3 + t2 * C3 + h * hs + C * 2 // +C*2 because it's value
+                    axpy(mut o[ob..ob + hs], att[row + t2], inp[v..v + hs])
+                }
+            }
+        }
+    })
+}
+
+priv fn attention_backward(
+    mut dinp: [f32], mut dpreatt: [f32], mut datt: [f32],
+    dout: [f32], inp: [f32], att: [f32],
+    B: u64, T: u64, C: u64, NH: u64,
+) needs { std.tasks.Tasks } {
+    // inp/dinp are (B,T,3C) query, key, value; att/datt/dpreatt are (B,NH,T,T); dout is (B,T,C)
+    let C3 = C * 3
+    let hs = C / NH // head size
+    let scale = 1.0f32 / std.f32.sqrt(hs.to_f32())
+    let TT = T * T
+    let BH = NH * TT
+
+    // backward pass 4 into att, through the value accumulation; parallel over B
+    std.tasks.par_for_chunks_mut(mut datt[0..B * BH], BH, { b, mut da =>
+        for t in 0..T {
+            for h in 0..NH {
+                let row = h * TT + t * T
+                let d = (b * T + t) * C + h * hs
+                for t2 in 0..t + 1 {
+                    let v = b * T * C3 + t2 * C3 + h * hs + C * 2
+                    da[row + t2] = dot(da[row + t2], inp[v..v + hs], dout[d..d + hs])
+                }
+            }
+        }
+    })
+
+    // backward passes 2 and 3, the softmax
+    std.tasks.par_for_chunks_mut(mut dpreatt[0..B * BH], BH, { b, mut dp =>
+        for t in 0..T {
+            for h in 0..NH {
+                let row = h * TT + t * T
+                let a = att[b * BH + row..b * BH + row + t + 1]
+                let da = datt[b * BH + row..b * BH + row + t + 1]
+                for t2 in 0..t + 1 {
+                    axpy2(mut dp[row..row + t + 1], 0.0f32 - a[t2], a, da[t2])
+                    dp[row + t2] += a[t2] * da[t2]
+                }
+            }
+        }
+    })
+
+    // backward pass 4 into value, and backward pass 1 (the query @ key matmul) into query and key
+    std.tasks.par_for_chunks_mut(mut dinp[0..B * T * C3], T * C3, { b, mut di =>
+        for t in 0..T {
+            for h in 0..NH {
+                let row = b * BH + h * TT + t * T
+                let d = (b * T + t) * C + h * hs
+                let q = t * C3 + h * hs
+                for t2 in 0..t + 1 {
+                    let v = t2 * C3 + h * hs + C * 2
+                    axpy(mut di[v..v + hs], att[row + t2], dout[d..d + hs])
+                }
+                for t2 in 0..t + 1 {
+                    let k = t2 * C3 + h * hs + C
+                    axpy2(mut di[q..q + hs], dpreatt[row + t2], inp[b * T * C3 + k..b * T * C3 + k + hs], scale)
+                    axpy2(mut di[k..k + hs], dpreatt[row + t2], inp[b * T * C3 + q..b * T * C3 + q + hs], scale)
+                }
+            }
+        }
+    })
+}
+
+priv const GELU_S: f32 = 0.7978845608f32 // sqrt(2 / pi)
+
+priv fn gelu_forward(mut out: [f32], inp: [f32]) needs { std.tasks.Tasks } {
+    // (approximate) GeLU, elementwise
+    let n = out.len() / NUM_PARALLELIZE
+    std.tasks.par_for_chunks_mut(mut out, n, { p, mut o =>
+        for i in 0..o.len() {
+            let x = inp[p * n + i]
+            let cube = 0.044715f32 * x * x * x
+            o[i] = 0.5f32 * x * (1.0f32 + std.f32.tanh(GELU_S * (x + cube)))
+        }
+    })
+}
+
+priv fn gelu_backward(mut dinp: [f32], inp: [f32], dout: [f32]) needs { std.tasks.Tasks } {
+    let n = dinp.len() / NUM_PARALLELIZE
+    std.tasks.par_for_chunks_mut(mut dinp, n, { p, mut dx =>
+        for i in 0..dx.len() {
+            let x = inp[p * n + i]
+            let cube = 0.044715f32 * x * x * x
+            let tanh_arg = GELU_S * (x + cube)
+            let tanh_out = std.f32.tanh(tanh_arg)
+            let coshf_out = std.f32.cosh(tanh_arg)
+            let sech_out = 1.0f32 / (coshf_out * coshf_out)
+            let local_grad = 0.5f32 * (1.0f32 + tanh_out) + x * 0.5f32 * sech_out * GELU_S * (1.0f32 + 3.0f32 * 0.044715f32 * x * x)
+            dx[i] += local_grad * dout[p * n + i]
+        }
+    })
+}
+
+priv fn residual_forward(mut out: [f32], inp1: [f32], inp2: [f32]) needs { std.tasks.Tasks } {
+    let n = out.len() / NUM_PARALLELIZE
+    std.tasks.par_for_chunks_mut(mut out, n, { p, mut o =>
+        for i in 0..o.len() { o[i] = inp1[p * n + i] + inp2[p * n + i] }
+    })
+}
+
+priv fn residual_backward(mut dinp1: [f32], mut dinp2: [f32], dout: [f32]) needs { std.tasks.Tasks } {
+    let n = dout.len() / NUM_PARALLELIZE
+    std.tasks.par_for_chunks_mut(mut dinp1, n, { p, mut d =>
+        for i in 0..d.len() { d[i] += dout[p * n + i] }
+    })
+    std.tasks.par_for_chunks_mut(mut dinp2, n, { p, mut d =>
+        for i in 0..d.len() { d[i] += dout[p * n + i] }
+    })
+}
+
+priv fn softmax_forward(mut probs: [f32], logits: [f32], T: u64, V: u64, Vp: u64) needs { std.tasks.Tasks } {
+    // logits and probs are (B,T,Vp); Vp is the padded vocab size, V the real one
+    std.tasks.par_for_chunks_mut(mut probs, T * Vp, { b, mut p =>
+        for t in 0..T {
+            let r = t * Vp
+            let l = logits[(b * T + t) * Vp..(b * T + t + 1) * Vp]
+            let maxval = std.f32.from_bits(0xff7fffffu32)
+            for i in 0..V { if l[i] > maxval { maxval = l[i] } }
+            for i in 0..V { p[r + i] = std.f32.exp(l[i] - maxval) }
+            let s = sum(p[r..r + V])
+            for i in 0..V { p[r + i] = p[r + i] / s }
+            // the padded dimensions get zero probability
+            for i in V..Vp { p[r + i] = 0.0f32 }
+        }
+    })
+}
+
+priv fn crossentropy_forward(mut losses: [f32], probs: [f32], targets: [i32], T: u64, Vp: u64) needs { std.tasks.Tasks } {
+    // loss = -log(probs[target])
+    std.tasks.par_for_chunks_mut(mut losses, T, { b, mut lc =>
+        for t in 0..T {
+            let bt = b * T + t
+            lc[t] = 0.0f32 - std.f32.ln(probs[bt * Vp + targets[bt].to_u64()])
+        }
+    })
+}
+
+priv fn crossentropy_softmax_backward(
+    mut dlogits: [f32], dlosses: [f32], probs: [f32], targets: [i32],
+    T: u64, V: u64, Vp: u64,
+) needs { std.tasks.Tasks } {
+    // backwards through both softmax and crossentropy
+    std.tasks.par_for_chunks_mut(mut dlogits, T * Vp, { b, mut d =>
+        for t in 0..T {
+            let bt = b * T + t
+            let r = t * Vp
+            let dloss = dlosses[bt]
+            axpy(mut d[r..r + V], dloss, probs[bt * Vp..bt * Vp + V])
+            let ix = targets[bt].to_u64()
+            if ix < V { d[r + ix] -= dloss }
+        }
+    })
+}
+
+// ----------------------------------------------------------------------------
+// GPT-2 model definition
+
+@derive(Copy)
+pub struct Config {
+    max_seq_len: u64 // e.g. 1024
+    vocab_size: u64 // e.g. 50257
+    num_layers: u64 // e.g. 12
+    num_heads: u64 // e.g. 12
+    channels: u64 // e.g. 768
+    padded_vocab_size: u64 // e.g. 50304
+}
+
+// the parameters of the model, in checkpoint order
+pub struct ParameterTensors {
+    wte: Vec<f32> // (V, C)
+    wpe: Vec<f32> // (maxT, C)
+    ln1w: Vec<f32> // (L, C)
+    ln1b: Vec<f32> // (L, C)
+    qkvw: Vec<f32> // (L, 3*C, C)
+    qkvb: Vec<f32> // (L, 3*C)
+    attprojw: Vec<f32> // (L, C, C)
+    attprojb: Vec<f32> // (L, C)
+    ln2w: Vec<f32> // (L, C)
+    ln2b: Vec<f32> // (L, C)
+    fcw: Vec<f32> // (L, 4*C, C)
+    fcb: Vec<f32> // (L, 4*C)
+    fcprojw: Vec<f32> // (L, C, 4*C)
+    fcprojb: Vec<f32> // (L, C)
+    lnfw: Vec<f32> // (C)
+    lnfb: Vec<f32> // (C)
+}
+
+priv fn zeros(n: u64) -> Vec<f32> { Vec.filled(n, 0.0f32) }
+
+pub fn ParameterTensors.zeros(c: Config) -> ParameterTensors {
+    let C = c.channels
+    let L = c.num_layers
+    ParameterTensors {
+        wte: zeros(c.padded_vocab_size * C)
+        wpe: zeros(c.max_seq_len * C)
+        ln1w: zeros(L * C)
+        ln1b: zeros(L * C)
+        qkvw: zeros(L * 3 * C * C)
+        qkvb: zeros(L * 3 * C)
+        attprojw: zeros(L * C * C)
+        attprojb: zeros(L * C)
+        ln2w: zeros(L * C)
+        ln2b: zeros(L * C)
+        fcw: zeros(L * 4 * C * C)
+        fcb: zeros(L * 4 * C)
+        fcprojw: zeros(L * C * 4 * C)
+        fcprojb: zeros(L * C)
+        lnfw: zeros(C)
+        lnfb: zeros(C)
+    }
+}
+
+/// Fills `dst` with little-endian f32s from `bytes` at `at`, and moves `at` past them.
+pub fn read_f32s(mut dst: [f32], bytes: [u8], mut at: u64) {
+    let n = dst.len()
+    let i: u64 = 0
+    while i + 4 <= n {
+        std.simd.f32x4.store_slice(std.simd.f32x4.load(bytes, at + i * 4), mut dst, i)
+        i += 4
+    }
+    while i < n {
+        dst[i] = std.f32.from_bits(read_u32(bytes, at + i * 4))
+        i += 1
+    }
+    at += n * 4
+}
+
+pub fn read_u32(bytes: [u8], at: u64) -> u32 {
+    bytes[at].to_u32() + (bytes[at + 1].to_u32() << 8) + (bytes[at + 2].to_u32() << 16) + (bytes[at + 3].to_u32() << 24)
+}
+
+pub fn ParameterTensors.read(mut p: ParameterTensors, bytes: [u8], mut at: u64) {
+    read_f32s(mut p.wte, bytes, mut at)
+    read_f32s(mut p.wpe, bytes, mut at)
+    read_f32s(mut p.ln1w, bytes, mut at)
+    read_f32s(mut p.ln1b, bytes, mut at)
+    read_f32s(mut p.qkvw, bytes, mut at)
+    read_f32s(mut p.qkvb, bytes, mut at)
+    read_f32s(mut p.attprojw, bytes, mut at)
+    read_f32s(mut p.attprojb, bytes, mut at)
+    read_f32s(mut p.ln2w, bytes, mut at)
+    read_f32s(mut p.ln2b, bytes, mut at)
+    read_f32s(mut p.fcw, bytes, mut at)
+    read_f32s(mut p.fcb, bytes, mut at)
+    read_f32s(mut p.fcprojw, bytes, mut at)
+    read_f32s(mut p.fcprojb, bytes, mut at)
+    read_f32s(mut p.lnfw, bytes, mut at)
+    read_f32s(mut p.lnfb, bytes, mut at)
+}
+
+pub fn ParameterTensors.count(p: ParameterTensors) -> u64 {
+    p.wte.len() + p.wpe.len() + p.ln1w.len() + p.ln1b.len() + p.qkvw.len() + p.qkvb.len()
+        + p.attprojw.len() + p.attprojb.len() + p.ln2w.len() + p.ln2b.len() + p.fcw.len() + p.fcb.len()
+        + p.fcprojw.len() + p.fcprojb.len() + p.lnfw.len() + p.lnfb.len()
+}
+
+priv fn ParameterTensors.fill_zero(mut p: ParameterTensors) {
+    fill_zero(mut p.wte)
+    fill_zero(mut p.wpe)
+    fill_zero(mut p.ln1w)
+    fill_zero(mut p.ln1b)
+    fill_zero(mut p.qkvw)
+    fill_zero(mut p.qkvb)
+    fill_zero(mut p.attprojw)
+    fill_zero(mut p.attprojb)
+    fill_zero(mut p.ln2w)
+    fill_zero(mut p.ln2b)
+    fill_zero(mut p.fcw)
+    fill_zero(mut p.fcb)
+    fill_zero(mut p.fcprojw)
+    fill_zero(mut p.fcprojb)
+    fill_zero(mut p.lnfw)
+    fill_zero(mut p.lnfb)
+}
+
+priv fn fill_zero(mut x: [f32]) { std.slice.fill(mut x, 0.0f32) }
+
+pub struct ActivationTensors {
+    encoded: Vec<f32> // (B, T, C)
+    ln1: Vec<f32> // (L, B, T, C)
+    ln1_mean: Vec<f32> // (L, B, T)
+    ln1_rstd: Vec<f32> // (L, B, T)
+    qkv: Vec<f32> // (L, B, T, 3*C)
+    atty: Vec<f32> // (L, B, T, C)
+    preatt: Vec<f32> // (L, B, NH, T, T)
+    att: Vec<f32> // (L, B, NH, T, T)
+    attproj: Vec<f32> // (L, B, T, C)
+    residual2: Vec<f32> // (L, B, T, C)
+    ln2: Vec<f32> // (L, B, T, C)
+    ln2_mean: Vec<f32> // (L, B, T)
+    ln2_rstd: Vec<f32> // (L, B, T)
+    fch: Vec<f32> // (L, B, T, 4*C)
+    fch_gelu: Vec<f32> // (L, B, T, 4*C)
+    fcproj: Vec<f32> // (L, B, T, C)
+    residual3: Vec<f32> // (L, B, T, C)
+    lnf: Vec<f32> // (B, T, C)
+    lnf_mean: Vec<f32> // (B, T)
+    lnf_rstd: Vec<f32> // (B, T)
+    logits: Vec<f32> // (B, T, Vp)
+    probs: Vec<f32> // (B, T, Vp)
+    losses: Vec<f32> // (B, T)
+}
+
+priv fn ActivationTensors.zeros(c: Config, B: u64, T: u64) -> ActivationTensors {
+    let BT = B * T
+    let C = c.channels
+    let L = c.num_layers
+    let NH = c.num_heads
+    ActivationTensors {
+        encoded: zeros(BT * C)
+        ln1: zeros(L * BT * C)
+        ln1_mean: zeros(L * BT)
+        ln1_rstd: zeros(L * BT)
+        qkv: zeros(L * BT * 3 * C)
+        atty: zeros(L * BT * C)
+        preatt: zeros(L * BT * NH * T)
+        att: zeros(L * BT * NH * T)
+        attproj: zeros(L * BT * C)
+        residual2: zeros(L * BT * C)
+        ln2: zeros(L * BT * C)
+        ln2_mean: zeros(L * BT)
+        ln2_rstd: zeros(L * BT)
+        fch: zeros(L * BT * 4 * C)
+        fch_gelu: zeros(L * BT * 4 * C)
+        fcproj: zeros(L * BT * C)
+        residual3: zeros(L * BT * C)
+        lnf: zeros(BT * C)
+        lnf_mean: zeros(BT)
+        lnf_rstd: zeros(BT)
+        logits: zeros(BT * c.padded_vocab_size)
+        probs: zeros(BT * c.padded_vocab_size)
+        losses: zeros(BT)
+    }
+}
+
+priv fn ActivationTensors.fill_zero(mut a: ActivationTensors) {
+    fill_zero(mut a.encoded)
+    fill_zero(mut a.ln1)
+    fill_zero(mut a.ln1_mean)
+    fill_zero(mut a.ln1_rstd)
+    fill_zero(mut a.qkv)
+    fill_zero(mut a.atty)
+    fill_zero(mut a.preatt)
+    fill_zero(mut a.att)
+    fill_zero(mut a.attproj)
+    fill_zero(mut a.residual2)
+    fill_zero(mut a.ln2)
+    fill_zero(mut a.ln2_mean)
+    fill_zero(mut a.ln2_rstd)
+    fill_zero(mut a.fch)
+    fill_zero(mut a.fch_gelu)
+    fill_zero(mut a.fcproj)
+    fill_zero(mut a.residual3)
+    fill_zero(mut a.lnf)
+    fill_zero(mut a.lnf_mean)
+    fill_zero(mut a.lnf_rstd)
+    fill_zero(mut a.logits)
+    fill_zero(mut a.probs)
+    fill_zero(mut a.losses)
+}
+
+priv fn ActivationTensors.count(a: ActivationTensors) -> u64 {
+    a.encoded.len() + a.ln1.len() + a.ln1_mean.len() + a.ln1_rstd.len() + a.qkv.len() + a.atty.len()
+        + a.preatt.len() + a.att.len() + a.attproj.len() + a.residual2.len() + a.ln2.len() + a.ln2_mean.len()
+        + a.ln2_rstd.len() + a.fch.len() + a.fch_gelu.len() + a.fcproj.len() + a.residual3.len() + a.lnf.len()
+        + a.lnf_mean.len() + a.lnf_rstd.len() + a.logits.len() + a.probs.len() + a.losses.len()
+}
+
+pub struct GPT2 {
+    config: Config
+    params: ParameterTensors
+    grads: ParameterTensors
+    // buffers for the AdamW optimizer
+    m: ParameterTensors
+    v: ParameterTensors
+    // activations and their gradients, sized for batch_size x seq_len
+    acts: ActivationTensors
+    grads_acts: ActivationTensors
+    batch_size: u64
+    seq_len: u64
+    // the tokens of the current forward pass
+    inputs: Vec<i32>
+    targets: Vec<i32>
+    mean_loss: f32 // after a forward pass with targets, the mean loss; -1 without
+}
+
+/// Loads a checkpoint written by train_gpt2.py, with room for batches up to B x T.
+pub fn GPT2.from_checkpoint(path: str, B: u64, T: u64) -> GPT2 needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, Error } {
+    let map = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    defer std.ReadMap.close(move map)?
+    let bytes = map.view_of()
+    if bytes.len() < HEADER_BYTES { fail Error.FileTooSmall { path: path.clone() } }
+    let magic = read_u32(bytes, 0).to_u64()
+    if magic != 20240326 { fail Error.BadMagic { path: path.clone(), magic } }
+    let version = read_u32(bytes, 4).to_u64()
+    if version != 3 { fail Error.BadVersion { path: path.clone(), version } }
+    let config = Config {
+        max_seq_len: read_u32(bytes, 8).to_u64()
+        vocab_size: read_u32(bytes, 12).to_u64()
+        num_layers: read_u32(bytes, 16).to_u64()
+        num_heads: read_u32(bytes, 20).to_u64()
+        channels: read_u32(bytes, 24).to_u64()
+        padded_vocab_size: read_u32(bytes, 28).to_u64()
+    }
+    let params = ParameterTensors.zeros(config)
+    if bytes.len() < HEADER_BYTES + params.count() * 4 { fail Error.FileTooSmall { path: path.clone() } }
+    let at = HEADER_BYTES
+    params.read(bytes, mut at)
+    GPT2 {
+        config
+        params
+        grads: ParameterTensors.zeros(config)
+        m: ParameterTensors.zeros(config)
+        v: ParameterTensors.zeros(config)
+        acts: ActivationTensors.zeros(config, B, T)
+        grads_acts: ActivationTensors.zeros(config, B, T)
+        batch_size: B
+        seq_len: T
+        inputs: Vec.filled(B * T, 0i32)
+        targets: Vec.filled(B * T, 0i32)
+        mean_loss: -1.0f32
+    }
+}
+
+pub fn GPT2.describe(m: GPT2) -> str {
+    let c = m.config
+    "[GPT-2]\nmax_seq_len: ${c.max_seq_len}\nvocab_size: ${c.vocab_size}\npadded_vocab_size: ${c.padded_vocab_size}\nnum_layers: ${c.num_layers}\nnum_heads: ${c.num_heads}\nchannels: ${c.channels}\nnum_parameters: ${m.params.count()}\n"
+}
+
+/// Runs the model on `inputs` (B,T). With targets it also sets `mean_loss`.
+pub fn GPT2.forward(mut m: GPT2, inputs: [i32], targets: Option<[i32]>, B: u64, T: u64) needs { std.tasks.Tasks } requires B * T <= m.batch_size * m.seq_len {
+    let V = m.config.vocab_size
+    let Vp = m.config.padded_vocab_size
+    let L = m.config.num_layers
+    let NH = m.config.num_heads
+    let C = m.config.channels
+    let BT = B * T
+    let BTC = BT * C
+    let ATT = BT * NH * T
+
+    // cache the inputs/targets
+    for i in 0..BT { m.inputs[i] = inputs[i] }
+    if targets is .Some(ts) { for i in 0..BT { m.targets[i] = ts[i] } }
+
+    encoder_forward(mut m.acts.encoded, inputs, m.params.wte, m.params.wpe, B, T, C)
+    for l in 0..L {
+        let x = l * BTC
+        let xe = x + BTC
+        let s = l * BT
+        let se = s + BT
+        let w = l * C
+        let we = w + C
+        let CC = C * C
+        let residual: [f32] = if l == 0 { m.acts.encoded[0..BTC] } else { m.acts.residual3[x - BTC..x] }
+        layernorm_forward(
+            mut m.acts.ln1[x..xe], mut m.acts.ln1_mean[s..se], mut m.acts.ln1_rstd[s..se],
+            residual, m.params.ln1w[w..we], m.params.ln1b[w..we], B, T, C,
+        )
+        matmul_forward(
+            mut m.acts.qkv[3 * x..3 * xe], m.acts.ln1[x..xe],
+            m.params.qkvw[l * 3 * CC..(l + 1) * 3 * CC], .Some(m.params.qkvb[3 * w..3 * we]), C, 3 * C,
+        )
+        attention_forward(
+            mut m.acts.atty[x..xe], mut m.acts.preatt[l * ATT..(l + 1) * ATT], mut m.acts.att[l * ATT..(l + 1) * ATT],
+            m.acts.qkv[3 * x..3 * xe], B, T, C, NH,
+        )
+        matmul_forward(
+            mut m.acts.attproj[x..xe], m.acts.atty[x..xe],
+            m.params.attprojw[l * CC..(l + 1) * CC], .Some(m.params.attprojb[w..we]), C, C,
+        )
+        residual_forward(mut m.acts.residual2[x..xe], residual, m.acts.attproj[x..xe])
+        layernorm_forward(
+            mut m.acts.ln2[x..xe], mut m.acts.ln2_mean[s..se], mut m.acts.ln2_rstd[s..se],
+            m.acts.residual2[x..xe], m.params.ln2w[w..we], m.params.ln2b[w..we], B, T, C,
+        )
+        matmul_forward(
+            mut m.acts.fch[4 * x..4 * xe], m.acts.ln2[x..xe],
+            m.params.fcw[l * 4 * CC..(l + 1) * 4 * CC], .Some(m.params.fcb[4 * w..4 * we]), C, 4 * C,
+        )
+        gelu_forward(mut m.acts.fch_gelu[4 * x..4 * xe], m.acts.fch[4 * x..4 * xe])
+        matmul_forward(
+            mut m.acts.fcproj[x..xe], m.acts.fch_gelu[4 * x..4 * xe],
+            m.params.fcprojw[l * 4 * CC..(l + 1) * 4 * CC], .Some(m.params.fcprojb[w..we]), 4 * C, C,
+        )
+        residual_forward(mut m.acts.residual3[x..xe], m.acts.residual2[x..xe], m.acts.fcproj[x..xe])
+    }
+    layernorm_forward(
+        mut m.acts.lnf[0..BTC], mut m.acts.lnf_mean[0..BT], mut m.acts.lnf_rstd[0..BT],
+        m.acts.residual3[(L - 1) * BTC..L * BTC], m.params.lnfw, m.params.lnfb, B, T, C,
+    )
+    matmul_forward(mut m.acts.logits[0..BT * Vp], m.acts.lnf[0..BTC], m.params.wte, .None, C, Vp)
+    softmax_forward(mut m.acts.probs[0..BT * Vp], m.acts.logits[0..BT * Vp], T, V, Vp)
+
+    if targets is .Some(ts) {
+        crossentropy_forward(mut m.acts.losses[0..BT], m.acts.probs, ts, T, Vp)
+        let sum: f32 = 0.0f32
+        for i in 0..BT { sum += m.acts.losses[i] }
+        m.mean_loss = sum / BT.to_f32()
+    } else {
+        m.mean_loss = -1.0f32
+    }
+}
+
+pub fn GPT2.zero_grad(mut m: GPT2) {
+    m.grads.fill_zero()
+    m.grads_acts.fill_zero()
+}
+
+/// Backpropagates the loss of the last forward pass, which must have been a full batch with targets.
+pub fn GPT2.backward(mut m: GPT2) needs { std.tasks.Tasks } requires m.mean_loss != -1.0f32 {
+    let B = m.batch_size
+    let T = m.seq_len
+    let V = m.config.vocab_size
+    let Vp = m.config.padded_vocab_size
+    let L = m.config.num_layers
+    let NH = m.config.num_heads
+    let C = m.config.channels
+    let BT = B * T
+    let BTC = BT * C
+    let ATT = BT * NH * T
+    let CC = C * C
+
+    // the loss is the mean over all (B,T) positions, so each contributes 1/(B*T)
+    let dloss = 1.0f32 / BT.to_f32()
+    for i in 0..BT { m.grads_acts.losses[i] = dloss }
+
+    crossentropy_softmax_backward(mut m.grads_acts.logits, m.grads_acts.losses, m.acts.probs, m.targets, T, V, Vp)
+    let no_bias: Vec<f32> = []
+    matmul_backward(
+        mut m.grads_acts.lnf, mut m.grads.wte, mut no_bias,
+        m.grads_acts.logits, m.acts.lnf, m.params.wte, C, Vp,
+    )
+    let last = (L - 1) * BTC
+    layernorm_backward(
+        mut m.grads_acts.residual3[last..last + BTC], mut m.grads.lnfw, mut m.grads.lnfb,
+        m.grads_acts.lnf, m.acts.residual3[last..last + BTC], m.params.lnfw, m.acts.lnf_mean, m.acts.lnf_rstd, B, T, C,
+    )
+
+    for back in 0..L {
+        let l = L - 1 - back
+        let x = l * BTC
+        let xe = x + BTC
+        let s = l * BT
+        let se = s + BT
+        let w = l * C
+        let we = w + C
+
+        residual_backward(mut m.grads_acts.residual2[x..xe], mut m.grads_acts.fcproj[x..xe], m.grads_acts.residual3[x..xe])
+        matmul_backward(
+            mut m.grads_acts.fch_gelu[4 * x..4 * xe], mut m.grads.fcprojw[l * 4 * CC..(l + 1) * 4 * CC], mut m.grads.fcprojb[w..we],
+            m.grads_acts.fcproj[x..xe], m.acts.fch_gelu[4 * x..4 * xe], m.params.fcprojw[l * 4 * CC..(l + 1) * 4 * CC], 4 * C, C,
+        )
+        gelu_backward(mut m.grads_acts.fch[4 * x..4 * xe], m.acts.fch[4 * x..4 * xe], m.grads_acts.fch_gelu[4 * x..4 * xe])
+        matmul_backward(
+            mut m.grads_acts.ln2[x..xe], mut m.grads.fcw[l * 4 * CC..(l + 1) * 4 * CC], mut m.grads.fcb[4 * w..4 * we],
+            m.grads_acts.fch[4 * x..4 * xe], m.acts.ln2[x..xe], m.params.fcw[l * 4 * CC..(l + 1) * 4 * CC], C, 4 * C,
+        )
+        layernorm_backward(
+            mut m.grads_acts.residual2[x..xe], mut m.grads.ln2w[w..we], mut m.grads.ln2b[w..we],
+            m.grads_acts.ln2[x..xe], m.acts.residual2[x..xe], m.params.ln2w[w..we], m.acts.ln2_mean[s..se], m.acts.ln2_rstd[s..se], B, T, C,
+        )
+        if l == 0 {
+            residual_backward(mut m.grads_acts.encoded, mut m.grads_acts.attproj[x..xe], m.grads_acts.residual2[x..xe])
+        } else {
+            residual_backward(mut m.grads_acts.residual3[x - BTC..x], mut m.grads_acts.attproj[x..xe], m.grads_acts.residual2[x..xe])
+        }
+        matmul_backward(
+            mut m.grads_acts.atty[x..xe], mut m.grads.attprojw[l * CC..(l + 1) * CC], mut m.grads.attprojb[w..we],
+            m.grads_acts.attproj[x..xe], m.acts.atty[x..xe], m.params.attprojw[l * CC..(l + 1) * CC], C, C,
+        )
+        attention_backward(
+            mut m.grads_acts.qkv[3 * x..3 * xe], mut m.grads_acts.preatt[l * ATT..(l + 1) * ATT], mut m.grads_acts.att[l * ATT..(l + 1) * ATT],
+            m.grads_acts.atty[x..xe], m.acts.qkv[3 * x..3 * xe], m.acts.att[l * ATT..(l + 1) * ATT], B, T, C, NH,
+        )
+        matmul_backward(
+            mut m.grads_acts.ln1[x..xe], mut m.grads.qkvw[l * 3 * CC..(l + 1) * 3 * CC], mut m.grads.qkvb[3 * w..3 * we],
+            m.grads_acts.qkv[3 * x..3 * xe], m.acts.ln1[x..xe], m.params.qkvw[l * 3 * CC..(l + 1) * 3 * CC], C, 3 * C,
+        )
+        if l == 0 {
+            layernorm_backward(
+                mut m.grads_acts.encoded, mut m.grads.ln1w[w..we], mut m.grads.ln1b[w..we],
+                m.grads_acts.ln1[x..xe], m.acts.encoded, m.params.ln1w[w..we], m.acts.ln1_mean[s..se], m.acts.ln1_rstd[s..se], B, T, C,
+            )
+        } else {
+            layernorm_backward(
+                mut m.grads_acts.residual3[x - BTC..x], mut m.grads.ln1w[w..we], mut m.grads.ln1b[w..we],
+                m.grads_acts.ln1[x..xe], m.acts.residual3[x - BTC..x], m.params.ln1w[w..we], m.acts.ln1_mean[s..se], m.acts.ln1_rstd[s..se], B, T, C,
+            )
+        }
+    }
+    encoder_backward(mut m.grads.wte, mut m.grads.wpe, m.grads_acts.encoded, m.inputs, B, T, C)
+}
+
+@derive(Copy)
+pub struct AdamW { learning_rate: f32, beta1: f32, beta2: f32, eps: f32, weight_decay: f32 }
+
+priv fn update_tensor(mut p: [f32], g: [f32], mut m: [f32], mut v: [f32], h: AdamW, step: u64) needs { std.tasks.Tasks } {
+    // reference: https://pytorch.org/docs/stable/generated/torch.optim.AdamW.html
+    let mt = 1.0f32 - std.f32.pow(h.beta1, step.to_f32())
+    let vt = 1.0f32 - std.f32.pow(h.beta2, step.to_f32())
+    // update the first moment (momentum)
+    let n = p.len() / NUM_PARALLELIZE
+    std.tasks.par_for_chunks_mut(mut m, n, { c, mut mc =>
+        for i in 0..mc.len() { mc[i] = h.beta1 * mc[i] + (1.0f32 - h.beta1) * g[c * n + i] }
+    })
+    // update the second moment (RMSprop)
+    std.tasks.par_for_chunks_mut(mut v, n, { c, mut vc =>
+        for i in 0..vc.len() { vc[i] = h.beta2 * vc[i] + (1.0f32 - h.beta2) * g[c * n + i] * g[c * n + i] }
+    })
+    // bias-correct both moments and update
+    std.tasks.par_for_chunks_mut(mut p, n, { c, mut pc =>
+        for i in 0..pc.len() {
+            let m_hat = m[c * n + i] / mt
+            let v_hat = v[c * n + i] / vt
+            pc[i] -= h.learning_rate * (m_hat / (std.f32.sqrt(v_hat) + h.eps) + h.weight_decay * pc[i])
+        }
+    })
+}
+
+/// One AdamW step; `step` counts from 1.
+pub fn GPT2.update(mut s: GPT2, h: AdamW, step: u64) needs { std.tasks.Tasks } {
+    update_tensor(mut s.params.wte, s.grads.wte, mut s.m.wte, mut s.v.wte, h, step)
+    update_tensor(mut s.params.wpe, s.grads.wpe, mut s.m.wpe, mut s.v.wpe, h, step)
+    update_tensor(mut s.params.ln1w, s.grads.ln1w, mut s.m.ln1w, mut s.v.ln1w, h, step)
+    update_tensor(mut s.params.ln1b, s.grads.ln1b, mut s.m.ln1b, mut s.v.ln1b, h, step)
+    update_tensor(mut s.params.qkvw, s.grads.qkvw, mut s.m.qkvw, mut s.v.qkvw, h, step)
+    update_tensor(mut s.params.qkvb, s.grads.qkvb, mut s.m.qkvb, mut s.v.qkvb, h, step)
+    update_tensor(mut s.params.attprojw, s.grads.attprojw, mut s.m.attprojw, mut s.v.attprojw, h, step)
+    update_tensor(mut s.params.attprojb, s.grads.attprojb, mut s.m.attprojb, mut s.v.attprojb, h, step)
+    update_tensor(mut s.params.ln2w, s.grads.ln2w, mut s.m.ln2w, mut s.v.ln2w, h, step)
+    update_tensor(mut s.params.ln2b, s.grads.ln2b, mut s.m.ln2b, mut s.v.ln2b, h, step)
+    update_tensor(mut s.params.fcw, s.grads.fcw, mut s.m.fcw, mut s.v.fcw, h, step)
+    update_tensor(mut s.params.fcb, s.grads.fcb, mut s.m.fcb, mut s.v.fcb, h, step)
+    update_tensor(mut s.params.fcprojw, s.grads.fcprojw, mut s.m.fcprojw, mut s.v.fcprojw, h, step)
+    update_tensor(mut s.params.fcprojb, s.grads.fcprojb, mut s.m.fcprojb, mut s.v.fcprojb, h, step)
+    update_tensor(mut s.params.lnfw, s.grads.lnfw, mut s.m.lnfw, mut s.v.lnfw, h, step)
+    update_tensor(mut s.params.lnfb, s.grads.lnfb, mut s.m.lnfb, mut s.v.lnfb, h, step)
+}
+
+// ----------------------------------------------------------------------------
+// Mersenne Twister, numerically identical to torch (llm.c's llmc/rand.h)
+
+priv const MT_N: u64 = 624
+priv const MT_M: u64 = 397
+
+priv struct Mt19937 {
+    state: Vec<u32>
+    left: u64
+    next: u64
+}
+
+priv fn manual_seed(seed: u32) -> Mt19937 {
+    let state: Vec<u32> = Vec.filled(MT_N, 0u32)
+    state[0] = seed
+    for j in 1..MT_N {
+        let prev = state[j - 1]
+        state[j] = 1812433253u32.wrapping_mul(prev ^ (prev >> 30)).wrapping_add(j.to_u32())
+    }
+    Mt19937 { state, left: 1, next: 0 }
+}
+
+priv fn Mt19937.next_state(mut s: Mt19937) {
+    // llm.c's three loops (j < N-M, j < N-1, j = N-1) in one, with the indices taken mod N
+    s.left = MT_N
+    s.next = 0
+    for j in 0..MT_N {
+        let y = (s.state[j] & 0x80000000u32) | (s.state[(j + 1) % MT_N] & 0x7fffffffu32)
+        let mag = if (y & 1u32) == 1u32 { 0x9908b0dfu32 } else { 0u32 }
+        s.state[j] = s.state[(j + MT_M) % MT_N] ^ (y >> 1) ^ mag
+    }
+}
+
+priv fn Mt19937.randint32(mut s: Mt19937) -> u32 {
+    s.left -= 1
+    if s.left == 0 { s.next_state() }
+    let y = s.state[s.next]
+    s.next += 1
+    y = y ^ (y >> 11)
+    y = y ^ ((y << 7) & 0x9d2c5680u32)
+    y = y ^ ((y << 15) & 0xefc60000u32)
+    y ^ (y >> 18)
+}
+
+// ----------------------------------------------------------------------------
+// Data Loader (llm.c's llmc/dataloader.h, for a single process)
+// llm.c globs a filename pattern for the data shards; here the pattern is a literal
+// file path, i.e. a single shard. With one shard, llm.c's shard shuffle draws no
+// random numbers, and moving past the end of the shard starts a new epoch (a reset).
+
+pub linear struct DataLoader {
+    tokens: std.ReadMap // the shard: a header of 256 int32, then uint16 tokens
+    B: u64
+    T: u64
+    num_tokens: u64 // total number of tokens
+    shard_num_samples: u64 // total number of samples in the shard
+    current_sample_idx: u64 // the current sample we are reading from
+    should_shuffle: bool
+    shuffle_rng: Mt19937
+    intra_shard_indices: Vec<u64>
+    inputs: Vec<i32> // input tokens into transformer
+    targets: Vec<i32> // target tokens for the transformer
+}
+
+pub fn DataLoader.open(path: str, B: u64, T: u64, should_shuffle: bool) -> DataLoader needs { std.sys.Fs } fails { std.sys.IoError, std.os.Errno, Error } {
+    let tokens = std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))?
+    // validate the header
+    let magic = tokens.read_le(0, 4)
+    let version = tokens.read_le(4, 4)
+    let ntok = tokens.read_le(8, 4) // number of tokens in the file
+    if magic != 20240520 {
+        std.ReadMap.close(move tokens)?
+        fail Error.BadMagic { path: path.clone(), magic }
+    }
+    if version != 1 {
+        std.ReadMap.close(move tokens)?
+        fail Error.BadVersion { path: path.clone(), version }
+    }
+    // the file size must be consistent with the number of tokens
+    if ntok == 0 || tokens.len() != HEADER_BYTES + ntok * 2 {
+        std.ReadMap.close(move tokens)?
+        fail Error.BadFileSize { path: path.clone() }
+    }
+    // we need at least one batch
+    if ntok < B * T + 1 {
+        std.ReadMap.close(move tokens)?
+        fail Error.FileTooSmall { path: path.clone() }
+    }
+    let d = DataLoader {
+        tokens: move tokens, B, T, num_tokens: ntok,
+        // -1 token due to us taking B*T+1 tokens but moving by B*T tokens
+        shard_num_samples: (ntok - 1) / (B * T),
+        current_sample_idx: 0,
+        should_shuffle,
+        shuffle_rng: manual_seed(42u32),
+        intra_shard_indices: [],
+        inputs: Vec.filled(B * T, 0i32),
+        targets: Vec.filled(B * T, 0i32),
+    }
+    // reset the loader, to initialize it
+    d.reset()
+    d
+}
+
+pub fn DataLoader.reset(mut d: DataLoader) {
+    d.current_sample_idx = 0
+    if d.should_shuffle {
+        // shuffle the examples inside the shard: a random permutation of 0..shard_num_samples
+        d.intra_shard_indices = Vec.filled(d.shard_num_samples, 0u64)
+        for i in 0..d.shard_num_samples { d.intra_shard_indices[i] = i }
+        let i = d.shard_num_samples
+        while i > 1 {
+            i -= 1
+            // pick an index j in [0, i] with equal probability, swap i <-> j
+            let j = (d.shuffle_rng.randint32() % (i + 1).to_u32()).to_u64()
+            let tmp = d.intra_shard_indices[i]
+            d.intra_shard_indices[i] = d.intra_shard_indices[j]
+            d.intra_shard_indices[j] = tmp
+        }
+    }
+}
+
+pub fn DataLoader.next_batch(mut d: DataLoader) {
+    // if the next batch would go past the end of the shard, start a new epoch
+    if d.current_sample_idx >= d.shard_num_samples { d.reset() }
+    let idx = if d.should_shuffle { d.intra_shard_indices[d.current_sample_idx] } else { d.current_sample_idx }
+    let at = HEADER_BYTES + idx * d.B * d.T * 2
+    // read B*T+1 uint16 tokens and decode them into inputs and targets
+    for i in 0..d.B * d.T {
+        d.inputs[i] = d.tokens.read_le(at + i * 2, 2).to_i32()
+        d.targets[i] = d.tokens.read_le(at + (i + 1) * 2, 2).to_i32()
+    }
+    d.current_sample_idx += 1
+}
+
+pub fn DataLoader.close(move d: DataLoader) fails { std.os.Errno } {
+    let DataLoader { tokens, .. } = move d
+    std.ReadMap.close(move tokens)?
+}
+
+// ----------------------------------------------------------------------------
+// sampler and tokenizer (decoding only)
+
+priv fn random_f32(mut state: u64) -> f32 {
+    // xorshift rng: https://en.wikipedia.org/wiki/Xorshift#xorshift.2A
+    state = state ^ (state >> 12)
+    state = state ^ (state << 25)
+    state = state ^ (state >> 27)
+    let r = (state.wrapping_mul(0x2545F4914F6CDD1Du64) >> 32) & 0xffffffffu64
+    (r >> 8).to_f32() / 16777216.0f32
+}
+
+priv fn sample_mult(probs: [f32], n: u64, coin: f32) -> u64 {
+    // sample an index from probabilities that sum to 1; coin is in [0, 1)
+    let cdf: f32 = 0.0f32
+    for i in 0..n {
+        cdf += probs[i]
+        if coin < cdf { return i }
+    }
+    n - 1
+}
+
+priv struct Tokenizer {
+    table: Vec<Vec<u8>>
+    eot_token: u64 // <|endoftext|> token id
+}
+
+priv fn load_tokenizer(path: str) -> Tokenizer needs { std.sys.Fs } fails { std.sys.IoError, Error } {
+    let bytes = std.sys.Fs.read(path)?
+    let magic = read_u32(bytes, 0).to_u64()
+    if magic != 20240328 { fail Error.BadMagic { path: path.clone(), magic } }
+    let version = read_u32(bytes, 4).to_u64()
+    let eot_token: u64 = 0
+    if version == 1 {
+        // version 1 didn't include the EOT token id
+        // so we assume it is 50256, the EOT in GPT-2
+        let vocab_size = read_u32(bytes, 8).to_u64()
+        if vocab_size != 50257 { fail Error.BadVocabSize { path: path.clone(), vocab_size } }
+        eot_token = 50256
+    } else if version == 2 {
+        eot_token = read_u32(bytes, 12).to_u64()
+    } else {
+        fail Error.BadVersion { path: path.clone(), version }
+    }
+    let tokens: Vec<Vec<u8>> = []
+    let at = HEADER_BYTES
+    for _ in 0..read_u32(bytes, 8) {
+        let n = bytes[at].to_u64()
+        tokens.push(bytes[at + 1..at + 1 + n].to_vec())
+        at += 1 + n
+    }
+    Tokenizer { table: tokens, eot_token }
+}
+
+priv fn is_printable(token: [u8]) -> bool {
+    // like llm.mojo's safe_printf: everything but empty tokens and tokens starting with a 0 byte
+    token.len() > 0 && token[0] != 0
+}
+
+// ----------------------------------------------------------------------------
+// main training loop
+
+pub fn main() fails { std.sys.IoError, std.os.Errno, Error } {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let B: u64 = 4
+        let T: u64 = 64
+        let val_num_batches: u64 = 5
+        let gen_max_length: u64 = 64
+
+        let model = GPT2.from_checkpoint("gpt2_124M.bin", B, T)?
+        std.sys.Stdio.write_out(model.describe())?
+
+        // tiny_shakespeare if available, else TinyStories
+        let data = if std.sys.Fs.exists("dev/data/tinyshakespeare/tiny_shakespeare_train.bin")? { "dev/data/tinyshakespeare/tiny_shakespeare" } else { "dev/data/tinystories/TinyStories" }
+        let train_loader = DataLoader.open("${data}_train.bin", B, T, true)?
+        defer DataLoader.close(move train_loader)?
+        let val_loader = DataLoader.open("${data}_val.bin", B, T, false)?
+        defer DataLoader.close(move val_loader)?
+        std.sys.Stdio.write_out("train dataset num_batches: ${train_loader.num_tokens / (B * T)}\nval dataset num_batches: ${val_loader.num_tokens / (B * T)}\n")?
+        std.sys.Stdio.write_out("num_activations: ${model.acts.count()}\n")?
+
+        let tokenizer = load_tokenizer("gpt2_tokenizer.bin")?
+        let rng_state: u64 = 1337
+        let adamw = AdamW { learning_rate: 0.0001f32, beta1: 0.9f32, beta2: 0.999f32, eps: 0.00000001f32, weight_decay: 0.0f32 }
+        let total_ms: f64 = 0.0f64
+
+        for step in 0..41 {
+            // once in a while estimate the validation loss
+            if step % 10 == 0 {
+                let val_loss: f32 = 0.0f32
+                val_loader.reset()
+                for _ in 0..val_num_batches {
+                    val_loader.next_batch()
+                    model.forward(val_loader.inputs, .Some(val_loader.targets), B, T)
+                    val_loss += model.mean_loss
+                }
+                std.sys.Stdio.write_out("val loss ${val_loss / val_num_batches.to_f32()}\n")?
+            }
+
+            // once in a while do model inference to print generated text
+            if step > 0 && step % 20 == 0 {
+                // fill up gen_tokens with the EOT token, which kicks off the generation
+                let gen_tokens: Vec<i32> = Vec.filled(B * T, tokenizer.eot_token.to_i32())
+                std.sys.Stdio.write_out("generating:\n---\n")?
+                for t in 1..gen_max_length {
+                    // wasteful: every token recomputes the forward pass for all (B,T) positions,
+                    // of which only row 0 up to t is used
+                    model.forward(gen_tokens, .None, B, T)
+                    let row = (t - 1) * model.config.padded_vocab_size
+                    let next = sample_mult(model.acts.probs[row..row + model.config.padded_vocab_size], model.config.vocab_size, random_f32(mut rng_state))
+                    gen_tokens[t] = next.to_i32()
+                    if is_printable(tokenizer.table[next]) { std.sys.Stdio.write_out(tokenizer.table[next])? }
+                }
+                std.sys.Stdio.write_out("\n---\n")?
+            }
+
+            // do a training step
+            let start = std.perf.now_ns()
+            train_loader.next_batch()
+            model.forward(train_loader.inputs, .Some(train_loader.targets), B, T)
+            model.zero_grad()
+            model.backward()
+            model.update(adamw, step + 1)
+            let ms = (std.perf.now_ns() - start).to_f64() / 1000000.0f64
+            total_ms += ms
+            let tok_s = (B * T).to_f64() * 1000.0f64 / ms
+            std.sys.Stdio.write_out("step $step: train loss ${model.mean_loss} (took ${ms.to_u64()} ms, average: ${(total_ms / (step + 1).to_f64()).to_u64()} ms, ${tok_s.to_u64()} tok/s)\n")?
+        }
+    }
+}

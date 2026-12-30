@@ -1,0 +1,8 @@
+*.bin
+/train_gpt2
+/test_gpt2
+.DS_Store
+dev/data/tinyshakespeare/
+dev/data/tinystories/
+__pycache__/
+.venv/
