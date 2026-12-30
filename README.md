@@ -1,6 +1,6 @@
 # llm.blood
 
-This project is a port of Andrej Karpathy's [llm.c](https://github.com/karpathy/llm.c) to [Blood](https://blood-lang.org), by way of its Mojo port [llm.mojo](https://github.com/dorjeduck/llm.mojo). Visit [llm.c](https://github.com/karpathy/llm.c) for a detailed explanation of the original project.
+This project is a port of Andrej Karpathy's [llm.c](https://github.com/karpathy/llm.c) to [Blood](https://blood-lang.org), by way of its Mojo port [llm.mojo](https://github.com/dorjeduck/llm.mojo). Visit [llm.c](https://github.com/karpathy/llm.c) for a detailed explanation of the original project. The port itself was done by Claude, Anthropic's AI assistant.
 
 **Notes:**
 
@@ -59,10 +59,10 @@ Average training loop time on an Apple M2 Pro (10 cores): B=4, T=64, 41 steps, f
 
 | Implementation             | Average Training Loop Time | Throughput |
 |----------------------------|----------------------------|------------|
-| train_gpt2.mojo            | 1430 ms                    | 179 tok/s  |
+| train_gpt2.mojo            | 1255 ms                    | 204 tok/s  |
 | train_gpt2.blood           | 1543 ms                    | 165 tok/s  |
-| train_gpt2.c (with OpenMP) | 1678 ms                    | 152 tok/s  |
-| train_gpt2.c (no OpenMP)   | 6351 ms                    | 40 tok/s   |
+| train_gpt2.c (with OpenMP) | 1684 ms                    | 152 tok/s  |
+| train_gpt2.c (no OpenMP)   | 6372 ms                    | 40 tok/s   |
 
 The Mojo and C numbers are from [llm.mojo](https://github.com/dorjeduck/llm.mojo)'s benchmark, the Blood number from a single run on the same machine. They are meant as a general comparison rather than precise, repeatable metrics.
 
