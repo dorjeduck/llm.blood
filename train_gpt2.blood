@@ -58,14 +58,26 @@ priv fn sum(x: [f32]) -> f32 {
     s
 }
 
-// y[i] += a * x[i]
+// y[i] += a * x[i]; 16 wide (two f32x8) and unrolled 4 times, like llm.mojo's vectorize[16, unroll_factor=4]
 priv fn axpy(mut y: [f32], a: f32, x: [f32]) {
     let n = y.len()
     let va = std.simd.f32x8.splat(a)
     let i: u64 = 0
-    while i + 8 <= n {
+    while i + 64 <= n {
         std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut y, i)
-        i += 8
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i + 8), std.simd.f32x8.load_slice(y, i + 8)), mut y, i + 8)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i + 16), std.simd.f32x8.load_slice(y, i + 16)), mut y, i + 16)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i + 24), std.simd.f32x8.load_slice(y, i + 24)), mut y, i + 24)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i + 32), std.simd.f32x8.load_slice(y, i + 32)), mut y, i + 32)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i + 40), std.simd.f32x8.load_slice(y, i + 40)), mut y, i + 40)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i + 48), std.simd.f32x8.load_slice(y, i + 48)), mut y, i + 48)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i + 56), std.simd.f32x8.load_slice(y, i + 56)), mut y, i + 56)
+        i += 64
+    }
+    while i + 16 <= n {
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i), std.simd.f32x8.load_slice(y, i)), mut y, i)
+        std.simd.f32x8.store_slice(std.simd.f32x8.fma(va, std.simd.f32x8.load_slice(x, i + 8), std.simd.f32x8.load_slice(y, i + 8)), mut y, i + 8)
+        i += 16
     }
     while i < n {
         y[i] = std.f32.fma(a, x[i], y[i])

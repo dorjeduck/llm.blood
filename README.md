@@ -60,8 +60,8 @@ Average training loop time on an Apple M2 Pro (10 cores): B=4, T=64, 41 steps, f
 | Implementation             | Average Training Loop Time | Throughput |
 |----------------------------|----------------------------|------------|
 | train_gpt2.mojo            | 1430 ms                    | 179 tok/s  |
+| train_gpt2.blood           | 1543 ms                    | 165 tok/s  |
 | train_gpt2.c (with OpenMP) | 1678 ms                    | 152 tok/s  |
-| train_gpt2.blood           | 1954 ms                    | 131 tok/s  |
 | train_gpt2.c (no OpenMP)   | 6351 ms                    | 40 tok/s   |
 
 The Mojo and C numbers are from [llm.mojo](https://github.com/dorjeduck/llm.mojo)'s benchmark, the Blood number from a single run on the same machine. They are meant as a general comparison rather than precise, repeatable metrics.
