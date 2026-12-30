@@ -1,6 +1,6 @@
 # llm.blood
 
-This project is a port of Andrej Karpathy's [llm.c](https://github.com/karpathy/llm.c) to [Blood](https://blood-lang.org), by way of its Mojo port [llm.mojo](https://github.com/dorjeduck/llm.mojo). Visit [llm.c](https://github.com/karpathy/llm.c) for a detailed explanation of the original project. The port itself was done by Claude, Anthropic's AI assistant.
+This project is a port of Andrej Karpathy's [llm.c](https://github.com/karpathy/llm.c) to [Blood](https://blood-lang.org), by way of its Mojo port [llm.mojo](https://github.com/dorjeduck/llm.mojo). Visit [llm.c](https://github.com/karpathy/llm.c) for a detailed explanation of the original project. Ported by Claude.
 
 **Notes:**
 
