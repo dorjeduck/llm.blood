@@ -2,5 +2,5 @@ Package {
     name: "llm"
     version: "0.1.0"
     entry: "llm.train_gpt2.main"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
 }

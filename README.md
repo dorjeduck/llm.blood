@@ -4,7 +4,7 @@ This project is a port of Andrej Karpathy's [llm.c](https://github.com/karpathy/
 
 **Notes:**
 
-- llm.blood requires **Blood 0.0.28** (pinned in `package.blood`). Blood is in early pre-alpha and changes quickly.
+- llm.blood requires **Blood 0.0.30** (pinned in `package.blood`). Blood is in early pre-alpha and changes quickly.
 - llm.blood is a port of the current version of llm.c ([train_gpt2.c @ 16c990f](https://github.com/karpathy/llm.c/blob/16c990f/train_gpt2.c)), CPU only. Like llm.c, the training program is a single file: `train_gpt2.blood`.
 - It splits the work across threads like llm.mojo, except where Blood requires otherwise:
   - tensors are separate arrays, read through bounds-checked slices: Blood refuses raw pointers in parallel loops
@@ -30,7 +30,7 @@ The Python scripts are from llm.c. `dev/data/tinyshakespeare.py` downloads and t
 ### Step 1: Install Blood
 
 ```bash
-curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.28
+curl -fsSL https://blood-lang.org/install.sh | sh -s -- --version 0.0.30
 ```
 
 ### Step 2: Build and run the training program
